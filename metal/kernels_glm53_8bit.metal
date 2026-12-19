@@ -5540,3 +5540,5 @@ kernel void moe_pf_dn_nax_mlx8(
         moe8_pf_dn_impl<64>(act_packed, Wd, Sd, Bd, y_packed, smW_pair, e, m0, mc, h0, tid);
     }
 }
+
+#include "kernels_r2.metal"

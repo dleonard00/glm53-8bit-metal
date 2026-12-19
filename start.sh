@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Dual-Mac Control Script for GLM-5.3-MLX-8bit Bare-Metal Metal 4.1 + 4-Rail TB5 RDMA Engine
-# Rank 0 (local): FastAPI HTTP server + TP=2 half + Zero-RDMA Rank-0 4-bit MTP
-# Rank 1 (PEER_HOST): Native C++ worker (0% idle CPU + Zero-Disk MTP RDMA streamer)
+# Rank 0 (local): Native C++20 glm53-8bit-http server (GLM53_USE_PYTHON_SERVER=1 fallback to server.py)
+#                 + TP=2 half + Zero-Disk RDMA-Streamed Rank-0 4-bit MTP
+# Rank 1 (PEER_HOST): Native C++ worker (0% idle CPU + Zero-Disk MTP RDMA streamer + Bank-0 Keepalive)
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -25,6 +26,7 @@ MODEL_DIR_R1="${PEER_MODEL_DIR:-${GLM53_REMOTE_MODEL_DIR:-$MODEL_DIR_R0}}"
 MTP_DIR_R0="${MTP_DIR:-${GLM53_MTP_DIR:-}}"
 MTP_DIR_R1="${PEER_MTP_DIR:-${GLM53_REMOTE_MTP_DIR:-$HOME/models/GLM-5.3-MTP-MLX}}"
 PYTHON_BIN="${PYTHON_BIN:-${GLM53_PYTHON:-$DIR/.venv/bin/python}}"
+USE_PY_SERVER="${GLM53_USE_PYTHON_SERVER:-0}"
 
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
@@ -37,7 +39,14 @@ URL="http://127.0.0.1:${PORT}"
 export GLM53_MTP_K="${GLM53_MTP_K:-4}"
 export GLM53_C4_MTP_K="${GLM53_C4_MTP_K:-2}"
 export GLM53_PIPE_CB="${GLM53_PIPE_CB:-1}"
+export GLM53_RDMA_STREAM="${GLM53_RDMA_STREAM:-1}"
+export GLM53_GPU_RDMA_FUSE="${GLM53_GPU_RDMA_FUSE:-1}"
 export GLM53_CPU_NORM="${GLM53_CPU_NORM:-1}"
+export GLM53_INT8_NAX="${GLM53_INT8_NAX:-1}"
+export GLM53_INT8_MOE="${GLM53_INT8_MOE:-0}"
+export GLM53_R2_NONABS="${GLM53_R2_NONABS:-1}"
+export GLM53_R1_KEEPALIVE="${GLM53_R1_KEEPALIVE:-16}"
+export GLM53_SPIN_WAIT_MS="${GLM53_SPIN_WAIT_MS:-5}"
 export GLM53_LOAD_THREADS="${GLM53_LOAD_THREADS:-16}"
 
 resolve_remote_dir() {
@@ -70,18 +79,36 @@ cmd_start() {
   caffeinate -u -t 2 >/dev/null 2>&1 </dev/null &
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_HOST" "caffeinate -u -t 2 >/dev/null 2>&1 </dev/null &" >/dev/null 2>&1 || true
 
-  nohup /usr/bin/caffeinate -is taskpolicy -a -t 0 -l 0 "$PYTHON_BIN" -u "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model "$MODEL_DIR_R0" \
-    --mtp-dir "$MTP_DIR_R0" \
-    --model-name "GLM-5.3-8bit" \
-    --max-ctx "$MAX_CTX" --slots "$SLOTS" \
-    --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
-    --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  local local_metal="$DIR/build/glm53_8bit.metallib"
+  [[ -r "$local_metal" ]] || local_metal="$DIR/metal"
+
+  if [[ "$USE_PY_SERVER" == "1" || ! -x "$DIR/build/glm53-8bit-http" ]]; then
+    nohup /usr/bin/caffeinate -dis taskpolicy -a -t 0 -l 0 "$PYTHON_BIN" -u "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model "$MODEL_DIR_R0" \
+      --mtp-dir "$MTP_DIR_R0" \
+      --model-name "GLM-5.3-8bit" \
+      --max-ctx "$MAX_CTX" --slots "$SLOTS" \
+      --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
+      --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup /usr/bin/caffeinate -dis taskpolicy -a -t 0 -l 0 "$DIR/build/glm53-8bit-http" \
+      --host "$HOST" --port "$PORT" \
+      --model "$MODEL_DIR_R0" \
+      --mtp-dir "$MTP_DIR_R0" \
+      --model-name "GLM-5.3-8bit" \
+      --metallib "$local_metal" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      --max-ctx "$MAX_CTX" --slots "$SLOTS" \
+      --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
+      --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   local r0_pid=$!
   echo "$r0_pid" >"$PID_FILE"
-  nohup /usr/bin/caffeinate -is -w "$r0_pid" >/dev/null 2>&1 </dev/null &
+  nohup /usr/bin/caffeinate -dis -w "$r0_pid" >/dev/null 2>&1 </dev/null &
 
   for _ in $(seq 1 80); do
     lsof -nP -iTCP:"$RDMA_PORT" -sTCP:LISTEN >/dev/null 2>&1 && break
@@ -89,12 +116,15 @@ cmd_start() {
   done
 
   nohup ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 "$REMOTE_HOST" \
-    "GLM53_PIPE_CB='$GLM53_PIPE_CB' GLM53_CPU_NORM='$GLM53_CPU_NORM' GLM53_LOAD_THREADS='$GLM53_LOAD_THREADS' \
-     /usr/bin/caffeinate -is taskpolicy -a -t 0 -l 0 '$REMOTE_DIR/build/glm53-8bit-test' \
+    "RMETAL='$REMOTE_DIR/build/glm53_8bit.metallib'; [ -r \"\$RMETAL\" ] || RMETAL='$REMOTE_DIR/metal'; \
+     GLM53_PIPE_CB='$GLM53_PIPE_CB' GLM53_RDMA_STREAM='$GLM53_RDMA_STREAM' GLM53_GPU_RDMA_FUSE='$GLM53_GPU_RDMA_FUSE' \
+     GLM53_CPU_NORM='$GLM53_CPU_NORM' GLM53_INT8_NAX='$GLM53_INT8_NAX' GLM53_INT8_MOE='$GLM53_INT8_MOE' GLM53_R2_NONABS='$GLM53_R2_NONABS' \
+     GLM53_SPIN_WAIT_MS='$GLM53_SPIN_WAIT_MS' GLM53_LOAD_THREADS='$GLM53_LOAD_THREADS' \
+     /usr/bin/caffeinate -dis taskpolicy -a -t 0 -l 0 '$REMOTE_DIR/build/glm53-8bit-test' \
       --rank 1 --world-size 2 --worker \
       --model '$MODEL_DIR_R1' \
       --mtp-dir '$MTP_DIR_R1' \
-      --metallib '$REMOTE_DIR/build/glm53_8bit.metallib' \
+      --metallib \"\$RMETAL\" \
       --max-ctx '$MAX_CTX' --slots '$SLOTS' \
       --peer-ip '$PEER_IP' --rdma-port '$RDMA_PORT' \
       --dev0 '$DEV0' --dev1 '$DEV1' --dev2 '$DEV2' --dev3 '$DEV3'" \
@@ -140,6 +170,7 @@ cmd_stop() {
   for lp in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
     kill -9 "$lp" 2>/dev/null || true
   done
+  pkill -9 -f "glm53-8bit-metal/build/glm53-8bit-http" 2>/dev/null || true
   pkill -9 -f "glm53-8bit-metal/server.py" 2>/dev/null || true
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_HOST" "pkill -9 -f 'glm53-8bit-test.*--worker' 2>/dev/null || true" 2>/dev/null || true
 }
@@ -158,7 +189,10 @@ Environment Variables:
   HOST / PORT / MAX_CTX / SLOTS         HTTP bind host (0.0.0.0), port (8125), ctx (32768), max slots (4)
   RANK0_IP / RDMA_PORT / RDMA_DEV0..3   TB5 RDMA handshake IP (192.168.0.1), port (52565), HCAs
   GLM53_MTP_K / GLM53_C4_MTP_K          Max MTP speculative depth c1 (4) / c4 (2)
-  GLM53_PIPE_CB / GLM53_CPU_NORM        Pipelined CBs (1) & CPU-fused AllReduce+RMSNorm (1)
+  GLM53_USE_PYTHON_SERVER               Set 1 to fall back to FastAPI server.py instead of native C++20 HTTP server
+  GLM53_INT8_NAX / GLM53_R2_NONABS      Hardware INT8 NAX QMM (1) & Non-Absorbed Masked FlashMLA D=256+256 (1)
+  GLM53_RDMA_STREAM / GLM53_GPU_RDMA_FUSE Zero-Barrier Ping-Pong RDMA (1) & Zero-Copy GPU-Fused Prefill RDMA (1)
+  GLM53_R1_KEEPALIVE                    Rank-1 Bank-0 Resident GPU Keepalive base sweeps (12)
 EOF
 }
 

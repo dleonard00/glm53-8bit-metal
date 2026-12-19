@@ -69,6 +69,7 @@ struct MMContext {
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    id<NSObject> latency_activity;
 };
 
 extern "C" {
@@ -99,14 +100,15 @@ MMContext* mm_init(const char* metallib_path) {
                 }
                 NSString* cSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
                                                            encoding:NSUTF8StringEncoding error:&err];
-                NSString* k1   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_mimo.metal"]
+                NSString* k1   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_glm53_8bit.metal"]
                                                            encoding:NSUTF8StringEncoding error:&err];
-                NSString* k2   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_prefill.metal"]
+                NSString* k2   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_r2.metal"]
                                                            encoding:NSUTF8StringEncoding error:&err];
-                if (cSrc && k1 && k2) {
+                if (cSrc && k1) {
                     k1 = [k1 stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
-                    k2 = [k2 stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
-                    NSString* combined = [NSString stringWithFormat:@"%@\n%@\n%@\n", cSrc, k1, k2];
+                    k1 = [k1 stringByReplacingOccurrencesOfString:@"#include \"kernels_r2.metal\"" withString:@""];
+                    NSString* k2clean = k2 ? [k2 stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""] : @"";
+                    NSString* combined = [NSString stringWithFormat:@"%@\n%@\n%@\n", cSrc, k1, k2clean];
                     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
                     opts.languageVersion = MTLLanguageVersion4_0;
                     if (@available(macOS 26.0, *)) {
@@ -208,6 +210,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"glm53-8bit-metal TP=2 realtime Metal4 inference"];
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -247,6 +252,10 @@ void mm_residency_release(MMContext* ctx) {
             }
             ctx->queues[b] = nil;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->queue = nil;
         if (ctx->residency) {
             [ctx->residency removeAllAllocations];
@@ -266,6 +275,10 @@ void mm_destroy(MMContext* ctx) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
+        }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
         }
         ctx->queue = nil;
         ctx->residency = nil;
@@ -700,24 +713,35 @@ uint64_t mm_alloc_cpu_ticket(MMContext* ctx) {
 
 void mm_cmd_submit_pipelined(MMContext* ctx, uint64_t wait_cpu_val, uint64_t signal_gpu_val) {
     if (!ctx) return;
-    @autoreleasepool {
-        [ctx->cmdbuf endCommandBuffer];
-        id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
-        if (wait_cpu_val > 0) {
-            [ctx->queue waitForEvent:ctx->cpu_event value:wait_cpu_val];
-        }
-        [ctx->queue commit:cbs count:1];
-        if (signal_gpu_val > 0) {
-            [ctx->queue signalEvent:ctx->event value:signal_gpu_val];
-        }
+    [ctx->cmdbuf endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+    if (wait_cpu_val > 0) {
+        [ctx->queue waitForEvent:ctx->cpu_event value:wait_cpu_val];
     }
+    [ctx->queue commit:cbs count:1];
+    if (signal_gpu_val > 0) {
+        [ctx->queue signalEvent:ctx->event value:signal_gpu_val];
+    }
+}
+
+static uint64_t spin_wait_ns(void) {
+    static int64_t cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("GLM53_SPIN_WAIT_MS");
+        int ms = env ? atoi(env) : 5;
+        if (ms < 0) ms = 0;
+        if (ms > 100) ms = 100;
+        cached = (int64_t)ms * 1000000LL;
+    }
+    return (uint64_t)cached;
 }
 
 int mm_wait_gpu_event(MMContext* ctx, uint64_t target) {
     if (!ctx || target == 0) return 0;
-    uint64_t spin_start = monotonic_ns();
+    const uint64_t spin_budget = spin_wait_ns();
+    uint64_t spin_start = spin_budget ? monotonic_ns() : 0ULL;
     while (ctx->event.signaledValue < target) {
-        if ((monotonic_ns() - spin_start) > 5000000ULL) {
+        if (spin_budget == 0ULL || (monotonic_ns() - spin_start) > spin_budget) {
             if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                 fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s) target=%llu cur=%llu\n",
                         (unsigned long long)target, (unsigned long long)ctx->event.signaledValue);
@@ -747,9 +771,10 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
-        uint64_t spin_start = monotonic_ns();
+        const uint64_t spin_budget = spin_wait_ns();
+        uint64_t spin_start = spin_budget ? monotonic_ns() : 0ULL;
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
+            if (spin_budget == 0ULL || (monotonic_ns() - spin_start) > spin_budget) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;

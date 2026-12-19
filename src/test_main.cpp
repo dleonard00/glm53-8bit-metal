@@ -11,6 +11,7 @@ int main(int argc, char** argv) {
     bool worker_mode = false;
     bool micro_bench = false;
     bool diag78 = false;
+    bool pf_bench = false;
     uint32_t max_ctx = 32768;
     uint32_t max_slots = 4;
     uint16_t rdma_port = 52565;
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new") max_new = std::atoi(next().c_str());
         else if (a == "--micro") micro_bench = true;
         else if (a == "--diag78") diag78 = true;
+        else if (a == "--pf-bench") pf_bench = true;
     }
 
     glm53::Glm53Engine eng;
@@ -159,7 +161,7 @@ int main(int argc, char** argv) {
                                       B, B * H * 2 / 1024, us, us * 156.0 / 1000.0);
             }
         }
-        uint64_t out_partial = eng.rdma_send_gpu ? eng.rdma_send_gpu : eng.s_partial.gpu_addr;
+        uint64_t out_partial = eng.rdma_send_gpu[0] ? eng.rdma_send_gpu[0] : eng.s_partial.gpu_addr;
         if (rank == 0 || rank == 1) {
             // Pure GPU kernel bandwidths inside 1 CB (20x repeats -> 0 commit overhead!)
             const auto& L = eng.weights.layers[eng.weights.layers.size() - 1];
@@ -340,6 +342,48 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Warmup 1 token on Rank 0 so cold JIT / page faults don't distort first benchmark!
+    {
+        int32_t wt = 154822;
+        glm53::SampleParams wsp; wsp.temperature = 0.0f;
+        eng.prefill(0, &wt, 1u, wsp);
+        eng.reset_slot(0);
+    }
+
+    if (pf_bench) {
+        glm53::SampleParams sp; sp.temperature = 0.0f;
+        eng.ecfg.enable_prefix_cache = false;
+        // 1. 4K Cold Prefill (4414 tokens) + 16-tok greedy output parity check
+        std::vector<int32_t> p4k(4414);
+        for (size_t i = 0; i < p4k.size(); ++i) p4k[i] = 1000 + (int32_t)((i * 2654435761u) % 50000u);
+        p4k[0] = 154822; p4k[1] = 154824;
+        eng.prof_attn_gpu = eng.prof_attn_rdma = eng.prof_moe_gpu = eng.prof_moe_rdma = eng.prof_lmh = eng.prof_mtp = 0.0;
+        double ms4 = 0.0;
+        int32_t t4_0 = eng.prefill(0, p4k.data(), (uint32_t)p4k.size(), sp, nullptr, &ms4);
+        printf("[PF4K] %zu toks in %.1f ms = %.1f tok/s | first_tok=%d | attn_g=%.1f attn_r=%.1f moe_g=%.1f moe_r=%.1f lmh=%.1f\n",
+               p4k.size(), ms4, (double)p4k.size() / (ms4 / 1000.0), t4_0,
+               eng.prof_attn_gpu, eng.prof_attn_rdma, eng.prof_moe_gpu, eng.prof_moe_rdma, eng.prof_lmh);
+        // Second 4K run (warm GPU clocks)
+        eng.prof_attn_gpu = eng.prof_attn_rdma = eng.prof_moe_gpu = eng.prof_moe_rdma = eng.prof_lmh = eng.prof_mtp = 0.0;
+        double ms4b = 0.0;
+        int32_t t4_1 = eng.prefill(0, p4k.data(), (uint32_t)p4k.size(), sp, nullptr, &ms4b);
+        printf("[PF4K_R2] %zu toks in %.1f ms = %.1f tok/s | first_tok=%d (match=%s) | attn_g=%.1f attn_r=%.1f moe_g=%.1f moe_r=%.1f lmh=%.1f\n",
+               p4k.size(), ms4b, (double)p4k.size() / (ms4b / 1000.0), t4_1, (t4_0 == t4_1 ? "YES" : "NO"),
+               eng.prof_attn_gpu, eng.prof_attn_rdma, eng.prof_moe_gpu, eng.prof_moe_rdma, eng.prof_lmh);
+        // 2. 16K Cold Prefill (17675 tokens)
+        std::vector<int32_t> p16k(17675);
+        for (size_t i = 0; i < p16k.size(); ++i) p16k[i] = 1000 + (int32_t)((i * 2654435761u) % 50000u);
+        p16k[0] = 154822; p16k[1] = 154824;
+        eng.prof_attn_gpu = eng.prof_attn_rdma = eng.prof_moe_gpu = eng.prof_moe_rdma = eng.prof_lmh = eng.prof_mtp = 0.0;
+        double ms16 = 0.0;
+        int32_t t16 = eng.prefill(0, p16k.data(), (uint32_t)p16k.size(), sp, nullptr, &ms16);
+        printf("[PF16K] %zu toks in %.1f ms = %.1f tok/s | first_tok=%d | attn_g=%.1f attn_r=%.1f moe_g=%.1f moe_r=%.1f lmh=%.1f\n",
+               p16k.size(), ms16, (double)p16k.size() / (ms16 / 1000.0), t16,
+               eng.prof_attn_gpu, eng.prof_attn_rdma, eng.prof_moe_gpu, eng.prof_moe_rdma, eng.prof_lmh);
+        eng.reset_slot(0);
+        eng.ecfg.enable_prefix_cache = true;
+    }
+
     // Rank 0 quick bring-up benchmark (AR vs MTP exact parity!)
     // Exact GLM-5.3 chat template: "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>What is 17 * 23?<|assistant|><think>"
     std::vector<int32_t> prompt = {154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827, 3838, 374, 220, 99419, 353, 220, 99619, 30, 154828, 154841};
@@ -352,6 +396,7 @@ int main(int argc, char** argv) {
         eng.stats.mtp_drafted = eng.stats.mtp_accepted = 0;
         uint32_t cached = 0; double pf_ms = 0;
         int32_t tok = eng.prefill(0, prompt.data(), (uint32_t)prompt.size(), sp, &cached, &pf_ms);
+        eng.prof_attn_gpu = eng.prof_attn_rdma = eng.prof_moe_gpu = eng.prof_moe_rdma = eng.prof_lmh = eng.prof_mtp = 0.0;
         std::vector<int32_t> out = {tok};
         auto td0 = std::chrono::steady_clock::now();
         while ((int)out.size() < max_new) {
@@ -377,14 +422,18 @@ int main(int argc, char** argv) {
         auto mtp2_toks = run_gen("MTP_K2", 2);
         auto mtp3_toks = run_gen("MTP_K3", 3);
         auto mtp4_toks = run_gen("MTP_K4", 4);
+        auto mtp5_toks = run_gen("MTP_K5", 5);
+        auto mtp6_toks = run_gen("MTP_K6", 6);
         auto first_diff = [&](const std::vector<int32_t>& a, const std::vector<int32_t>& b) -> int {
             size_t n = std::min(a.size(), b.size());
             for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return (int)i;
             return (a.size() == b.size()) ? -1 : (int)n;
         };
         int d2 = first_diff(ar_toks, mtp2_toks), d3 = first_diff(ar_toks, mtp3_toks), d4 = first_diff(ar_toks, mtp4_toks);
-        printf("AR == MTP PARITY: K2=%s(%d) K3=%s(%d) K4=%s(%d) (%zu toks)\n",
-               d2 < 0 ? "PASS" : "FAIL", d2, d3 < 0 ? "PASS" : "FAIL", d3, d4 < 0 ? "PASS" : "FAIL", d4, ar_toks.size());
+        int d5 = first_diff(ar_toks, mtp5_toks), d6 = first_diff(ar_toks, mtp6_toks);
+        printf("AR == MTP PARITY: K2=%s(%d) K3=%s(%d) K4=%s(%d) K5=%s(%d) K6=%s(%d) (%zu toks)\n",
+               d2 < 0 ? "PASS" : "FAIL", d2, d3 < 0 ? "PASS" : "FAIL", d3, d4 < 0 ? "PASS" : "FAIL", d4,
+               d5 < 0 ? "PASS" : "FAIL", d5, d6 < 0 ? "PASS" : "FAIL", d6, ar_toks.size());
     }
     eng.shutdown();
     return 0;

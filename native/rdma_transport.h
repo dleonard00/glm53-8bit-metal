@@ -13,8 +13,11 @@ typedef struct RdmaContext RdmaContext;
 // Pre-registers 16 KiB page-aligned communication buffers (<= max_mr_size 15.6 MiB)
 // that can also be zero-copy wrapped as MTLBuffers.
 
-// Default chunk buffer size per slot: 8 MiB (well within Apple's 0xfa0000 = 15.625 MiB MR cap).
-#define RDMA_SLOT_BYTES (8u * 1024u * 1024u)
+// Default slot 0 buffer size: 60 MiB (5 x 12 MiB sub-MRs within Apple's 15.625 MiB MR cap;
+// covers B=4608 x 6144 BF16 = 54.00 MiB in 1 zero-copy Metal buffer -> 0 memcpy + 0 CPU NEON!).
+// Ping-pong stream max (slots 0 & 1 simultaneously armed): 6 MiB (<= 3 MiB/rail posted RECV cap!).
+#define RDMA_SLOT_BYTES       (60u * 1024u * 1024u)
+#define RDMA_STREAM_MAX_BYTES (6u * 1024u * 1024u)
 
 // Maximum Thunderbolt RDMA rails (4x TB5 on dual M5 Ultra Mac Studios).
 #define RDMA_MAX_RAILS 4
@@ -43,7 +46,23 @@ int rdma_num_rails(const RdmaContext* ctx);
 // for zero-copy Metal wrapping via mm_buf_wrap_nocopy().
 void* rdma_send_buf(RdmaContext* ctx);
 void* rdma_recv_buf(RdmaContext* ctx);
+void* rdma_send_buf_slot(RdmaContext* ctx, int slot);
+void* rdma_recv_buf_slot(RdmaContext* ctx, int slot);
 size_t rdma_slot_bytes(const RdmaContext* ctx);
+size_t rdma_stream_max_bytes(const RdmaContext* ctx);
+
+// Zero-copy waved exchange directly between send_slots[0] <-> recv_slots[0] (up to 60 MiB, 0 memcpy, 0 CPU NEON!)
+int rdma_zc_exchange(RdmaContext* ctx, size_t nbytes);
+
+// Zero-Barrier Ping-Pong Streamed RDMA AllReduce (140 layers -> 1 initial barrier hidden behind GPU!)
+int rdma_stream_begin(RdmaContext* ctx, size_t nbytes);
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot);
+int rdma_stream_exchange_only(RdmaContext* ctx, int slot);
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, uint16_t* out_ptr, size_t count);
+int rdma_stream_allreduce_add_rmsnorm_bf16(RdmaContext* ctx, int slot,
+                                           uint16_t* hidden_inout, const uint16_t* norm_w,
+                                           uint16_t* norm_out, size_t B, size_t D, float eps,
+                                           uint32_t out_row_start, uint32_t out_row_count);
 
 // Synchronous barrier across both ranks (over RDMA).
 int rdma_barrier(RdmaContext* ctx);

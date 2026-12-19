@@ -11,14 +11,19 @@ BUILD_DIR := build
 NATIVE_OBJS := $(BUILD_DIR)/metal_bridge.o $(BUILD_DIR)/rdma_transport.o
 METALLIB := $(BUILD_DIR)/glm53_8bit.metallib
 METAL_SRC := metal/kernels_glm53_8bit.metal
-METAL_HDR := metal/common.metal
-HDRS := src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp src/prefix_cache.hpp src/sampler.hpp native/metal_bridge.h native/rdma_transport.h
+METAL_HDR := metal/common.metal metal/kernels_r2.metal
+HDRS := src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp src/prefix_cache.hpp src/sampler.hpp src/bpe_detok.hpp native/metal_bridge.h native/rdma_transport.h
+HAS_METAL := $(shell xcrun -sdk macosx -find metal >/dev/null 2>&1 && echo 1 || echo 0)
 
 .PHONY: all binaries metallib clean
 
+ifeq ($(HAS_METAL),1)
 all: binaries metallib
+else
+all: binaries
+endif
 
-binaries: $(BUILD_DIR)/glm53-8bit-test $(BUILD_DIR)/libglm53_8bit_metal.dylib
+binaries: $(BUILD_DIR)/glm53-8bit-test $(BUILD_DIR)/glm53-8bit-http $(BUILD_DIR)/libglm53_8bit_metal.dylib
 
 metallib: $(METALLIB)
 
@@ -38,6 +43,9 @@ $(METALLIB): $(METAL_SRC) $(METAL_HDR) | $(BUILD_DIR)
 
 $(BUILD_DIR)/glm53-8bit-test: src/test_main.cpp $(HDRS) $(NATIVE_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) src/test_main.cpp $(NATIVE_OBJS) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/glm53-8bit-http: src/http_server.cpp $(HDRS) $(NATIVE_OBJS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) src/http_server.cpp $(NATIVE_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/libglm53_8bit_metal.dylib: src/c_api.cpp $(HDRS) $(NATIVE_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -shared -fPIC src/c_api.cpp $(NATIVE_OBJS) $(LDFLAGS) -o $@
