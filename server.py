@@ -527,7 +527,7 @@ def main():
     ap.add_argument("--model-name", default="GLM-5.3-8bit")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8125)
-    ap.add_argument("--max-ctx", type=int, default=32768)
+    ap.add_argument("--max-ctx", type=int, default=524288)
     ap.add_argument("--slots", type=int, default=4)
     ap.add_argument("--peer-ip", default="192.168.0.1")
     ap.add_argument("--rdma-port", type=int, default=52565)

@@ -67,6 +67,7 @@ public:
 
     size_t num_entries() const { return lru_.size(); }
     size_t used_bytes() const { return used_bytes_; }
+    size_t max_bytes() const { return max_bytes_; }
 
 private:
     size_t max_bytes_;

@@ -11,8 +11,10 @@ from transformers import PreTrainedTokenizerFast
 
 
 class LruTokenCache:
-    def __init__(self, cap: int = 256):
+    def __init__(self, cap: int = 256, max_total_tokens: int = 2_000_000):
         self.cap = cap
+        self.max_total_tokens = max_total_tokens
+        self.total_tokens = 0
         self.d: OrderedDict[str, list[int]] = OrderedDict()
 
     def get(self, key: str):
@@ -22,10 +24,18 @@ class LruTokenCache:
         return v
 
     def put(self, key: str, val: list[int]):
+        n = len(val)
+        if n > self.max_total_tokens:
+            return
+        old = self.d.pop(key, None)
+        if old is not None:
+            self.total_tokens -= len(old)
         self.d[key] = val
+        self.total_tokens += n
         self.d.move_to_end(key)
-        while len(self.d) > self.cap:
-            self.d.popitem(last=False)
+        while len(self.d) > self.cap or self.total_tokens > self.max_total_tokens:
+            _, evicted = self.d.popitem(last=False)
+            self.total_tokens -= len(evicted)
 
 
 def main():
@@ -84,7 +94,6 @@ def main():
                 if isinstance(stop, str):
                     stop = [stop]
                 out = {
-                    "ids": ids,
                     "in_thinking": False,
                     "stream": bool(body.get("stream", False)),
                     "max_tokens": int(body.get("max_tokens") or 256),
@@ -92,9 +101,10 @@ def main():
                     "top_p": float(body.get("top_p", 1.0) or 1.0),
                     "top_k": int(body.get("top_k", 0) or 0),
                     "seed": body.get("seed"),
+                    "ids": ids,
                     "stop": stop,
                 }
-                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
                 continue
 
@@ -110,6 +120,8 @@ def main():
             ct_kwargs = body.get("chat_template_kwargs") or {}
             enable_thinking = ct_kwargs.get("enable_thinking", body.get("enable_thinking", True))
             reasoning_effort = ct_kwargs.get("reasoning_effort", body.get("reasoning_effort", "max"))
+            if isinstance(reasoning_effort, str) and reasoning_effort.lower() == "none":
+                enable_thinking = False
             if isinstance(body.get("thinking"), dict):
                 t_type = body["thinking"].get("type", "enabled")
                 if t_type == "disabled":
@@ -180,7 +192,6 @@ def main():
             if isinstance(stop, str):
                 stop = [stop]
             out = {
-                "ids": ids,
                 "in_thinking": in_thinking,
                 "stream": bool(body.get("stream", False)),
                 "max_tokens": int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024),
@@ -188,9 +199,10 @@ def main():
                 "top_p": float(body.get("top_p", 1.0) or 1.0),
                 "top_k": int(body.get("top_k", 0) or 0),
                 "seed": body.get("seed"),
+                "ids": ids,
                 "stop": stop,
             }
-            sys.stdout.write(json.dumps(out) + "\n")
+            sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
             sys.stdout.flush()
         except Exception as e:
             sys.stdout.write(json.dumps({"error": str(e)}) + "\n")

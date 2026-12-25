@@ -11,7 +11,7 @@ cd "$DIR"
 
 HOST="${HOST:-${GLM53_HOST:-0.0.0.0}}"
 PORT="${PORT:-${GLM53_PORT:-8125}}"
-MAX_CTX="${MAX_CTX:-${GLM53_MAX_CTX:-32768}}"
+MAX_CTX="${MAX_CTX:-${GLM53_MAX_CTX:-524288}}"
 SLOTS="${SLOTS:-${GLM53_SLOTS:-16}}"
 RDMA_PORT="${RDMA_PORT:-${GLM53_RDMA_PORT:-52565}}"
 PEER_IP="${RANK0_IP:-${GLM53_PEER_IP:-192.168.0.1}}"
@@ -129,6 +129,7 @@ cmd_start() {
      GLM53_DB_PREFILL='$GLM53_DB_PREFILL' GLM53_MOE192='$GLM53_MOE192' GLM53_MOE_SPLIT_TH='$GLM53_MOE_SPLIT_TH' GLM53_RUNTIME_METAL='$GLM53_RUNTIME_METAL' \
      GLM53_CPU_NORM='$GLM53_CPU_NORM' GLM53_INT8_NAX='$GLM53_INT8_NAX' GLM53_INT8_MOE='$GLM53_INT8_MOE' GLM53_R2_NONABS='$GLM53_R2_NONABS' \
      GLM53_SPIN_WAIT_MS='$GLM53_SPIN_WAIT_MS' GLM53_LOAD_THREADS='$GLM53_LOAD_THREADS' \
+     GLM53_KV_POOL_TOKENS='${GLM53_KV_POOL_TOKENS:-}' GLM53_KV_LAZY='${GLM53_KV_LAZY:-}' \
      /usr/bin/caffeinate -dis taskpolicy -a -t 0 -l 0 '$REMOTE_DIR/build/glm53-8bit-test' \
       --rank 1 --world-size 2 --worker \
       --model '$MODEL_DIR_R1' \
@@ -195,7 +196,7 @@ Environment Variables:
   PEER_MODEL_DIR / GLM53_REMOTE_MODEL_DIR  Model dir on Rank 1 (default: MODEL_DIR)
   MTP_DIR / GLM53_MTP_DIR               Optional 4-bit MTP dir on Rank 0 (empty streams over TB5 RDMA from Rank 1!)
   PEER_MTP_DIR / GLM53_REMOTE_MTP_DIR   Optional 4-bit MTP dir on Rank 1 (default: $HOME/models/GLM-5.3-MTP-MLX)
-  HOST / PORT / MAX_CTX / SLOTS         HTTP bind host (0.0.0.0), port (8125), ctx (32768), max slots (4)
+  HOST / PORT / MAX_CTX / SLOTS         HTTP bind host (0.0.0.0), port (8125), ctx (524288), max slots (16)
   RANK0_IP / RDMA_PORT / RDMA_DEV0..3   TB5 RDMA handshake IP (192.168.0.1), port (52565), HCAs
   GLM53_MTP_K / GLM53_C4_MTP_K          Max MTP speculative depth c1 (4) / c4 (2)
   GLM53_USE_PYTHON_SERVER               Set 1 to fall back to FastAPI server.py instead of native C++20 HTTP server

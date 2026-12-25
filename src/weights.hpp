@@ -838,9 +838,9 @@ private:
         };
 
         if (rank == 0) {
-            // Allocate single contiguous 6 GiB slab on Rank 0 ONLY (Bank 0 in single-bank mode -> ZERO bank switch!)
-            mtp_arena = new ergo::MetalArena(ctx, 6ull << 30, 0, false, split_banks);
-            if (split_banks) mtp_arena->set_bank(2, 6ull << 30);
+            // Allocate single exact-sized slab on Rank 0 ONLY (~5.25 GiB, Bank 0 in single-bank mode -> ZERO bank switch!)
+            mtp_arena = new ergo::MetalArena(ctx, 6ull << 30, lay.total_bytes, false, split_banks);
+            if (split_banks) mtp_arena->set_bank(2, lay.total_bytes);
             ergo::Slice blob = mtp_arena->alloc(lay.total_bytes);
             mtp_arena->commit_and_first_touch(first_touch_pso);
 

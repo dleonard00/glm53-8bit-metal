@@ -12,8 +12,8 @@ int main(int argc, char** argv) {
     bool micro_bench = false;
     bool diag78 = false;
     bool pf_bench = false;
-    uint32_t max_ctx = 32768;
-    uint32_t max_slots = 4;
+    uint32_t max_ctx = 524288;
+    uint32_t max_slots = 16;
     uint16_t rdma_port = 52565;
     int max_new = 32;
     std::string model_dir = "models/GLM-5.3-MLX-8bit";

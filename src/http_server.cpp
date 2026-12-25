@@ -193,7 +193,7 @@ public:
         }
         if (resp.empty()) { res.error = "empty tokenizer response"; return res; }
 
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (resp.rfind("{\"error\":", 0) == 0) {
             res.error = resp;
             return res;
         }
@@ -212,6 +212,7 @@ public:
         size_t p = find_val("ids");
         if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
         ++p;
+        res.ids.reserve(std::max<size_t>(64u, (resp.size() - p) / 6u));
         while (p < resp.size()) {
             BpeDetokenizer::skip_ws(resp, p);
             if (p >= resp.size() || resp[p] == ']') break;
@@ -519,6 +520,7 @@ public:
                 for (int i = 0; i < K; ++i) {
                     uint32_t sid = batch_sids[i];
                     uint32_t sp = batch_spans[i];
+                    eng->set_slot_cap((int)sid, sp * eng->kv_sub_ctx);
                     ActiveSlot sl;
                     sl.slot_id = sid;
                     sl.slot_span = sp;
@@ -557,6 +559,7 @@ public:
                     uint32_t cached = 0;
                     uint32_t plen = (uint32_t)req->prompt_ids.size();
                     int32_t first_tok = eng->prefill((int)sid, req->prompt_ids.data(), plen, req->sp, &cached);
+                    eng->set_slot_cap((int)sid, sp * eng->kv_sub_ctx);
                     ActiveSlot sl;
                     sl.slot_id = sid;
                     sl.slot_span = sp;
@@ -741,7 +744,7 @@ struct HttpRequest {
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    char tmp[65536];
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
         if (r <= 0) return false;
@@ -819,6 +822,8 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > 256ull * 1024ull * 1024ull) return false;
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
             if (r <= 0) return false;
@@ -839,12 +844,14 @@ static std::string make_health_json(ServerCtx* sc) {
     uint64_t psav  = sc->worker->st_psaved.load(std::memory_order_relaxed);
     double acc_pct = dr ? (100.0 * (double)acc / (double)dr) : 0.0;
     double mean_em = steps ? ((double)toks / (double)steps) : 1.0;
-    char buf[640];
+    char buf[768];
     snprintf(buf, sizeof(buf),
         "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"glm53-8bit-metal\",\"server\":\"cpp-native\","
-        "\"world_size\":%d,\"mtp\":%s,\"steps\":%llu,\"tokens\":%llu,\"mtp_accept_pct\":%.1f,"
+        "\"world_size\":%d,\"max_ctx\":%u,\"kv_pool_tokens\":%u,\"kv_sub_ctx\":%u,\"slots\":%u,"
+        "\"mtp\":%s,\"steps\":%llu,\"tokens\":%llu,\"mtp_accept_pct\":%.1f,"
         "\"mtp_mean_emit\":%.2f,\"prefix_hits\":%llu,\"prefix_saved_tokens\":%llu}",
         json_escape(sc->model_name).c_str(), sc->eng->world_size,
+        sc->eng->ecfg.max_ctx, sc->eng->kv_pool_tokens, sc->eng->kv_sub_ctx, sc->eng->ecfg.max_slots,
         sc->eng->weights.has_mtp ? "true" : "false",
         (unsigned long long)steps, (unsigned long long)toks, acc_pct, mean_em,
         (unsigned long long)phits, (unsigned long long)psav);
@@ -875,10 +882,16 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= sc->eng->ecfg.max_ctx) {
+        std::string msg = "Prompt length (" + std::to_string(pp.ids.size()) +
+                          " tokens) exceeds maximum context length (" + std::to_string(sc->eng->ecfg.max_ctx) + " tokens)";
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}", req.keep_alive);
+    }
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    int max_avail = std::max(1, (int)sc->eng->ecfg.max_ctx - (int)greq->prompt_ids.size());
+    greq->max_tokens = std::min(pp.max_tokens, max_avail);
     greq->sp.temperature = pp.temperature;
     greq->sp.top_p = pp.top_p;
     greq->sp.top_k = pp.top_k;
@@ -1354,10 +1367,16 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= sc->eng->ecfg.max_ctx) {
+        std::string msg = "Prompt length (" + std::to_string(pp.ids.size()) +
+                          " tokens) exceeds maximum context length (" + std::to_string(sc->eng->ecfg.max_ctx) + " tokens)";
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}", req.keep_alive);
+    }
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    int max_avail = std::max(1, (int)sc->eng->ecfg.max_ctx - (int)greq->prompt_ids.size());
+    greq->max_tokens = std::min(pp.max_tokens, max_avail);
     greq->sp.temperature = pp.temperature;
     greq->sp.top_p = pp.top_p;
     greq->sp.top_k = pp.top_k;
@@ -1605,10 +1624,16 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= sc->eng->ecfg.max_ctx) {
+        std::string msg = "Prompt length (" + std::to_string(pp.ids.size()) +
+                          " tokens) exceeds maximum context length (" + std::to_string(sc->eng->ecfg.max_ctx) + " tokens)";
+        return send_http_json(fd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(msg) + "\"}}", req.keep_alive);
+    }
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    int max_avail = std::max(1, (int)sc->eng->ecfg.max_ctx - (int)greq->prompt_ids.size());
+    greq->max_tokens = std::min(pp.max_tokens, max_avail);
     greq->sp.temperature = pp.temperature;
     greq->sp.top_p = pp.top_p;
     greq->sp.top_k = pp.top_k;
@@ -1831,7 +1856,8 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "GLM-5.3-8bit";
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8125;
-    uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u;
+    const char* mc_env = getenv("MAX_CTX") ? getenv("MAX_CTX") : getenv("GLM53_MAX_CTX");
+    uint32_t max_ctx = mc_env ? (uint32_t)strtoul(mc_env, nullptr, 10) : 524288u;
     uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 16u;
     std::string peer_ip = getenv("RANK0_IP") ? getenv("RANK0_IP") : "192.168.0.1";
     uint16_t rdma_port = getenv("RDMA_PORT") ? (uint16_t)atoi(getenv("RDMA_PORT")) : 52565u;
